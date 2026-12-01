@@ -23,43 +23,9 @@ interface DockLoad {
 
 const API = 'https://sorting-dashboard-api-208732756826.europe-west4.run.app/dashboard/NextDayProgress'
 const ALLOWED_LOAD_CODES = new Set(['PNLMAI', 'PNLMA2', 'PNLPAR', 'DHLFY'])
-
-// ── Default Dataset matching the Reflex DBeaver query (PNLMAI, PNLPAR, DHLFY) ──
-const DEFAULT_LOADS: DockLoad[] = [
-  {
-    id: 'load-pnlmai',
-    load_code: 'PNLMAI',
-    load_designation: 'PostNL Brievenbuspakje',
-    dock: 'DOCK002',
-    planned_loading_time: '223000',
-    scheduled_time: '22:30',
-    picks_confirmed: 412,
-    picks_total: 460,
-    pick_pct: 90
-  },
-  {
-    id: 'load-pnlpar',
-    load_code: 'PNLPAR',
-    load_designation: 'PostNL Pakketten',
-    dock: 'DOCK003',
-    planned_loading_time: '230000',
-    scheduled_time: '23:00',
-    picks_confirmed: 582,
-    picks_total: 970,
-    pick_pct: 60
-  },
-  {
-    id: 'load-dhlfy',
-    load_code: 'DHLFY',
-    load_designation: 'DHL For You',
-    dock: 'DOCK005',
-    planned_loading_time: '233000',
-    scheduled_time: '23:30',
-    picks_confirmed: 145,
-    picks_total: 520,
-    pick_pct: 28
-  }
-]
+const POLL_INTERVAL_MS = 5_000
+const REQUEST_TIMEOUT_MS = 8_000
+const STALE_THRESHOLD_MS = 35_000
 
 const props = withDefaults(defineProps<{
   managedStatus?: boolean
@@ -84,7 +50,28 @@ const orangeThreshold = computed(() => {
   return Number.isFinite(q) && q > 0 ? q : 50
 })
 
-const rawLoads = ref<DockLoad[]>(DEFAULT_LOADS)
+const rawLoads = ref<DockLoad[]>([])
+const hasLoaded = ref(false)
+const lastUpdatedMs = ref<number | null>(null)
+const connectionError = ref(false)
+const nowMs = ref(Date.now())
+
+const timeFormatter = new Intl.DateTimeFormat('nl-NL', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit'
+})
+
+const lastUpdatedLabel = computed(() => {
+  if (lastUpdatedMs.value === null) return ''
+  return timeFormatter.format(new Date(lastUpdatedMs.value))
+})
+
+const isStale = computed(() => {
+  if (connectionError.value) return true
+  if (lastUpdatedMs.value === null) return false
+  return nowMs.value - lastUpdatedMs.value > STALE_THRESHOLD_MS
+})
 
 function formatHhmmssToHhmm(raw?: string | number): string {
   if (!raw) return '00:00'
@@ -95,7 +82,7 @@ function formatHhmmssToHhmm(raw?: string | number): string {
 }
 
 function normalizeIncomingLoads(incoming: any[]): DockLoad[] {
-  const normalized = incoming
+  return incoming
     .map((item, idx) => {
       const rawCode = String(item.load_code ?? '').trim()
       // Extract clean code if legacy mock had date prefix like "23/10/26 PNLPAR"
@@ -127,8 +114,6 @@ function normalizeIncomingLoads(incoming: any[]): DockLoad[] {
       }
     })
     .filter((l) => ALLOWED_LOAD_CODES.has(l.load_code))
-
-  return normalized.length > 0 ? normalized : DEFAULT_LOADS
 }
 
 // Chronological sort from earliest upcoming departure to latest (matching ORDER BY cghdch, cgccha)
@@ -192,7 +177,9 @@ const topKpis = computed(() => {
 })
 
 const historyText = computed(() => {
-  if (!earliestLoads.value.length) return ''
+  if (!earliestLoads.value.length) {
+    return hasLoaded.value ? 'Geen actieve loads gevonden voor vandaag' : 'Reflex gegevens laden…'
+  }
   const first = earliestLoads.value[0]
   const designations = earliestLoads.value
     .map((l) => `${l.load_designation} (${l.dock})`)
@@ -212,20 +199,38 @@ watchEffect(() => {
   }
 })
 
+let fetchInFlight = false
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let clockTimer: ReturnType<typeof setInterval> | null = null
+
 const fetchData = async () => {
+  if (fetchInFlight) return
+  fetchInFlight = true
   try {
-    const res = await axios.get(API)
-    if (res.data?.loads?.length) {
-      // Only overwrite if the backend is returning the new 3-load dataset (with PNLMAI or load_designation)
-      const hasNewFormat = res.data.loads.some(
-        (l: any) => l.load_designation || l.load_code === 'PNLMAI'
-      )
-      if (hasNewFormat) {
-        rawLoads.value = normalizeIncomingLoads(res.data.loads)
+    const signal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+        : undefined
+    const res = await axios.get(API, {
+      params: { _ts: Date.now() },
+      timeout: REQUEST_TIMEOUT_MS,
+      ...(signal ? { signal } : {})
+    })
+    if (Array.isArray(res.data?.loads)) {
+      const normalized = normalizeIncomingLoads(res.data.loads)
+      if (normalized.length > 0) {
+        rawLoads.value = normalized
       }
+      hasLoaded.value = true
+      lastUpdatedMs.value = Date.now()
+      nowMs.value = lastUpdatedMs.value
+      connectionError.value = false
     }
-  } catch (err) {
-    rawLoads.value = DEFAULT_LOADS
+  } catch {
+    // Behoud laatst bekende live data; toon verbindingswaarschuwing in plaats van mock-data
+    connectionError.value = true
+  } finally {
+    fetchInFlight = false
   }
 }
 
@@ -235,159 +240,287 @@ onMounted(() => {
     setBodyColor(computedStatus.value)
   }
   fetchData()
-  const id = setInterval(fetchData, 5_000)
-  onBeforeUnmount(() => clearInterval(id))
+  pollTimer = setInterval(fetchData, POLL_INTERVAL_MS)
+  clockTimer = setInterval(() => {
+    nowMs.value = Date.now()
+  }, 5_000)
+})
+
+onBeforeUnmount(() => {
+  if (pollTimer) clearInterval(pollTimer)
+  if (clockTimer) clearInterval(clockTimer)
 })
 </script>
 
 <template>
-  <header>Next Day Progress</header>
+  <div class="nd-shell">
+    <header class="nd-header">Next Day Progress</header>
 
-  <main class="nd-main">
-    <!-- Top KPI section: 2 side-by-side KpiCards (Openstaande Picks & Geconfirmde Picks) -->
-    <section class="kpi-area nd-kpi-area">
-      <div class="kpis">
-        <KpiCard
-          v-for="k in topKpis"
-          :key="k.label"
-          v-bind="k"
-        />
+    <main class="nd-main">
+      <!-- Top KPI section: 2 side-by-side KpiCards (Openstaande Picks & Geconfirmde Picks) -->
+      <section class="kpi-area nd-kpi-area">
+        <div class="kpis">
+          <KpiCard
+            v-for="k in topKpis"
+            :key="k.label"
+            v-bind="k"
+          />
+        </div>
+      </section>
+
+      <div class="nd-subbar">
+        <p class="history nd-history">{{ historyText }}</p>
+        <span
+          v-if="lastUpdatedLabel"
+          class="nd-live-pill"
+          :class="{ 'is-stale': isStale }"
+        >
+          <span class="nd-live-dot" aria-hidden="true"></span>
+          <template v-if="connectionError">
+            Geen verbinding · {{ lastUpdatedLabel }}
+          </template>
+          <template v-else-if="isStale">
+            Vertraagd · {{ lastUpdatedLabel }}
+          </template>
+          <template v-else>
+            Live · {{ lastUpdatedLabel }}
+          </template>
+        </span>
+        <span v-else-if="connectionError" class="nd-live-pill is-stale">
+          <span class="nd-live-dot" aria-hidden="true"></span>
+          Verbinding opnieuw proberen…
+        </span>
       </div>
-    </section>
 
-    <p class="history nd-history">{{ historyText }}</p>
+      <!-- Chronological load rows from top (earliest) to bottom: PNLMAI, PNLMA2, PNLPAR, DHLFY -->
+      <section v-if="sortedLoads.length" class="people-list pickup-list">
+        <div
+          v-for="load in sortedLoads"
+          :key="load.id"
+          class="person-bar pickup-card"
+          :class="[
+            { 'is-next': isEarliestMoment(load) },
+            `card-${dialClass(load.pick_pct)}`
+          ]"
+        >
+          <!-- Top row of card: Planned Loading Time + Dock + Load Designation + Dial -->
+          <div class="pickup-top">
+            <div class="pickup-left">
+              <div
+                class="time-badge"
+                :class="isEarliestMoment(load) ? `badge-${dialClass(load.pick_pct)}` : ''"
+              >
+                <span class="time-main">{{ load.scheduled_time }}</span>
+                <span class="time-dock">{{ load.dock }}</span>
+              </div>
 
-    <!-- Chronological load rows from top (earliest) to bottom: PNLMAI, PNLPAR, DHLFY -->
-    <section class="people-list pickup-list">
-      <div
-        v-for="load in sortedLoads"
-        :key="load.id"
-        class="person-bar pickup-card"
-        :class="[
-          { 'is-next': isEarliestMoment(load) },
-          `card-${dialClass(load.pick_pct)}`
-        ]"
-      >
-        <!-- Top row of card: Planned Loading Time + Dock + Load Designation + Dial -->
-        <div class="pickup-top">
-          <div class="pickup-left">
+              <div class="carrier-block">
+                <div class="carrier-line">
+                  <span class="carrier-title">{{ load.load_designation }}</span>
+                  <span class="carrier-code-inline">{{ load.load_code }}</span>
+                  <span
+                    v-if="isEarliestMoment(load)"
+                    class="next-badge"
+                    :class="`badge-${dialClass(load.pick_pct)}`"
+                  >
+                    EERSTVOLGEND
+                  </span>
+                </div>
+                <div class="meta-line">
+                  <span class="meta-code">{{ load.load_code }}</span>
+                  <span class="meta-sep">•</span>
+                  <span>Geplande laadtijd: {{ load.scheduled_time }}</span>
+                  <span class="meta-sep">•</span>
+                  <span class="meta-status">Dock: {{ load.dock }}</span>
+                </div>
+              </div>
+            </div>
+
             <div
-              class="time-badge"
-              :class="isEarliestMoment(load) ? `badge-${dialClass(load.pick_pct)}` : ''"
+              class="dial pickup-dial"
+              :class="dialClass(load.pick_pct)"
+              :style="{ '--value': Math.round(load.pick_pct) }"
             >
-              <span class="time-main">{{ load.scheduled_time }}</span>
-              <span class="time-dock">{{ load.dock }}</span>
-            </div>
-
-            <div class="carrier-block">
-              <div class="carrier-line">
-                <span class="carrier-title">{{ load.load_designation }}</span>
-                <span
-                  v-if="isEarliestMoment(load)"
-                  class="next-badge"
-                  :class="`badge-${dialClass(load.pick_pct)}`"
-                >
-                  EERSTVOLGEND
-                </span>
-              </div>
-              <div class="meta-line">
-                <span class="meta-code">{{ load.load_code }}</span>
-                <span class="meta-sep">•</span>
-                <span>Geplande laadtijd: {{ load.scheduled_time }}</span>
-                <span class="meta-sep">•</span>
-                <span class="meta-status">Dock: {{ load.dock }}</span>
-              </div>
+              <span>{{ Math.round(load.pick_pct) }}%</span>
             </div>
           </div>
 
-          <div
-            class="dial pickup-dial"
-            :class="dialClass(load.pick_pct)"
-            :style="{ '--value': Math.round(load.pick_pct) }"
-          >
-            <span>{{ Math.round(load.pick_pct) }}%</span>
+          <!-- Bottom row of card: Single full-width progress bar for Confirmed Picks -->
+          <div class="pickup-bar-single">
+            <div class="prog-head">
+              <span class="prog-label">Geconfirmde Picks</span>
+              <span class="prog-val">
+                <strong>{{ load.picks_confirmed.toLocaleString('nl-NL') }}</strong> /
+                {{ load.picks_total.toLocaleString('nl-NL') }} picks
+                ({{ Math.round(load.pick_pct) }}%)
+              </span>
+            </div>
+            <div class="prog-track">
+              <div
+                class="prog-fill"
+                :class="`fill-${dialClass(load.pick_pct)}`"
+                :style="{ width: `${Math.min(100, Math.max(0, load.pick_pct))}%` }"
+              ></div>
+            </div>
           </div>
         </div>
+      </section>
 
-        <!-- Bottom row of card: Single full-width progress bar for Confirmed Picks -->
-        <div class="pickup-bar-single">
-          <div class="prog-head">
-            <span class="prog-label">Geconfirmde Picks</span>
-            <span class="prog-val">
-              <strong>{{ load.picks_confirmed.toLocaleString('nl-NL') }}</strong> /
-              {{ load.picks_total.toLocaleString('nl-NL') }} picks
-              ({{ Math.round(load.pick_pct) }}%)
-            </span>
-          </div>
-          <div class="prog-track">
-            <div
-              class="prog-fill"
-              :class="`fill-${dialClass(load.pick_pct)}`"
-              :style="{ width: `${Math.min(100, Math.max(0, load.pick_pct))}%` }"
-            ></div>
-          </div>
-        </div>
-      </div>
-    </section>
-  </main>
+      <section v-else class="nd-empty">
+        <p>{{ connectionError ? 'Kan geen verbinding maken met Reflex API — opnieuw proberen…' : 'Next Day loads laden…' }}</p>
+      </section>
+    </main>
+  </div>
 </template>
 
 <style scoped>
+.nd-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 0;
+  overflow: hidden;
+  container: nd-view / size;
+}
+
+.nd-header {
+  flex: 0 0 clamp(32px, 9.5cqh, 108px);
+  background: var(--clr-header);
+  color: var(--clr-text-light);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: clamp(1rem, min(5.8cqi, 5.2cqh), 4.8rem);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding-inline: 2cqi;
+  box-sizing: border-box;
+  z-index: 2;
+}
+
 .nd-main {
-  padding: 2vh 2.5vw 3vh 2.5vw;
+  flex: 1 1 0;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  padding: clamp(5px, 1.3cqh, 20px) clamp(8px, 2cqi, 32px) clamp(6px, 1.6cqh, 22px);
+  gap: clamp(4px, 0.95cqh, 14px);
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .nd-kpi-area {
-  flex: 0 0 22vh;
+  flex: 0 0 clamp(56px, 16cqh, 185px);
+  min-block-size: 0;
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+}
+
+.nd-kpi-area .kpis {
+  gap: clamp(8px, 2.4cqi, 36px);
 }
 
 .nd-kpi-area :deep(.kpi-card) {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: 1.5vh 1.5vw;
+  padding: clamp(4px, 1cqh, 16px) clamp(6px, 1.4cqi, 20px);
+  min-block-size: 0;
 }
 
 .nd-kpi-area :deep(.kpi-value) {
-  font-size: clamp(3rem, 11vw, 6.2rem);
+  font-size: clamp(1.25rem, min(7.2cqi, 6.6cqh), 4.8rem);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 .nd-kpi-area :deep(.kpi-title) {
-  font-size: clamp(1.4rem, 4.2vw, 2.6rem);
+  font-size: clamp(0.65rem, min(2.3cqi, 2cqh), 1.55rem);
+  line-height: 1.1;
 }
 
 .nd-kpi-area :deep(.kpi-label) {
-  font-size: clamp(0.95rem, 2.2vw, 1.5rem);
+  font-size: clamp(0.55rem, min(1.7cqi, 1.5cqh), 1.15rem);
+  margin-top: clamp(2px, 0.35cqh, 6px);
+}
+
+.nd-subbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(6px, 1.2cqi, 18px);
+  flex-wrap: wrap;
 }
 
 .nd-history {
-  margin: 1.4vh 0 1.2vh 0;
-  font-size: clamp(1.05rem, 2.3vw, 1.65rem);
+  margin: 0;
+  font-size: clamp(0.64rem, min(2cqi, 1.8cqh), 1.35rem);
   font-weight: 600;
+  line-height: 1.2;
+  opacity: 0.95;
+}
+
+.nd-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.16em 0.65em;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.25);
+  color: #ffffff;
+  font-size: clamp(0.56rem, min(1.5cqi, 1.4cqh), 1rem);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.nd-live-pill.is-stale {
+  background: rgba(180, 83, 9, 0.92);
+}
+
+.nd-live-dot {
+  width: 0.55em;
+  height: 0.55em;
+  border-radius: 50%;
+  background: #4ade80;
+  box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.3);
+  flex-shrink: 0;
+}
+
+.nd-live-pill.is-stale .nd-live-dot {
+  background: #fde047;
+  box-shadow: none;
 }
 
 .pickup-list {
-  --person-gap: 1.6vh;
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--person-gap);
-  margin-top: 0.8vh;
+  flex: 1 1 0;
+  min-block-size: 0;
+  display: grid;
+  grid-auto-rows: minmax(0, 1fr);
+  gap: clamp(4px, 1.1cqh, 14px);
+  margin-top: 0;
 }
 
 .pickup-card {
-  height: auto !important;
-  min-height: 12.2vh;
+  height: 100% !important;
+  min-height: 0 !important;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   align-items: stretch;
-  padding: 1.6vh 2.4vw;
+  padding: clamp(5px, 1.1cqh, 16px) clamp(8px, 1.8cqi, 28px);
   background: rgba(232, 240, 250, 0.95);
-  border-radius: 0 1rem 0 0;
-  border-left: 1.2vw solid var(--clr-header);
+  border-radius: 0 clamp(0.45rem, 1cqi, 1rem) 0 0;
+  border-left: clamp(5px, 0.9cqi, 16px) solid var(--clr-header);
   box-shadow: 0 5px 16px rgba(0, 0, 0, 0.18);
   box-sizing: border-box;
+  overflow: hidden;
 }
 
 .pickup-card.is-next {
@@ -396,15 +529,15 @@ onMounted(() => {
 }
 
 .pickup-card.is-next.card-good {
-  border-left: 1.4vw solid #0b7c4b;
+  border-left-color: #0b7c4b;
 }
 
 .pickup-card.is-next.card-warn {
-  border-left: 1.4vw solid #ff9c2a;
+  border-left-color: #ff9c2a;
 }
 
 .pickup-card.is-next.card-bad {
-  border-left: 1.4vw solid #d6252c;
+  border-left-color: #d6252c;
 }
 
 /* Top part of each pickup card */
@@ -412,14 +545,16 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 2vw;
+  gap: clamp(6px, 1.5cqi, 24px);
+  min-block-size: 0;
 }
 
 .pickup-left {
   display: flex;
   align-items: center;
-  gap: 2.2vw;
-  min-width: 0;
+  gap: clamp(6px, 1.6cqi, 26px);
+  min-inline-size: 0;
+  flex: 1 1 auto;
 }
 
 .time-badge {
@@ -429,9 +564,9 @@ onMounted(() => {
   justify-content: center;
   background: var(--clr-header);
   color: #ffffff;
-  border-radius: 0.6rem;
-  padding: 0.7vh 1.6vw;
-  min-width: 14vw;
+  border-radius: clamp(0.3rem, 0.6cqi, 0.6rem);
+  padding: clamp(3px, 0.55cqh, 10px) clamp(6px, 1.2cqi, 20px);
+  min-inline-size: clamp(54px, 10cqi, 170px);
   text-align: center;
   flex-shrink: 0;
 }
@@ -449,57 +584,74 @@ onMounted(() => {
 }
 
 .time-main {
-  font-size: clamp(1.6rem, 4.2vw, 2.9rem);
+  font-size: clamp(0.8rem, min(3.2cqi, 2.7cqh), 2.3rem);
   font-weight: 800;
   line-height: 1.05;
+  font-variant-numeric: tabular-nums;
 }
 
 .time-dock {
-  font-size: clamp(0.85rem, 1.8vw, 1.25rem);
+  font-size: clamp(0.5rem, min(1.5cqi, 1.25cqh), 1rem);
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   opacity: 0.92;
-  margin-top: 0.2vh;
+  margin-top: 0.15cqh;
+  white-space: nowrap;
 }
 
 .carrier-block {
   display: flex;
   flex-direction: column;
-  gap: 0.4vh;
-  min-width: 0;
+  gap: clamp(1px, 0.3cqh, 5px);
+  min-inline-size: 0;
 }
 
 .carrier-line {
   display: flex;
   align-items: center;
-  gap: 1.4vw;
+  gap: clamp(4px, 0.9cqi, 14px);
   flex-wrap: wrap;
+  min-inline-size: 0;
 }
 
 .carrier-title {
-  font-size: clamp(1.5rem, 3.8vw, 2.6rem);
+  font-size: clamp(0.78rem, min(3cqi, 2.5cqh), 2.15rem);
   font-weight: 800;
   color: var(--clr-text-dark);
   line-height: 1.1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.carrier-code-inline {
+  display: none;
+  font-size: clamp(0.55rem, min(1.7cqi, 1.4cqh), 0.95rem);
+  font-weight: 800;
+  color: #334155;
 }
 
 .next-badge {
   background: #0b7c4b;
   color: #ffffff;
-  font-size: clamp(0.75rem, 1.6vw, 1.1rem);
+  font-size: clamp(0.48rem, min(1.3cqi, 1.1cqh), 0.95rem);
   font-weight: 800;
-  padding: 0.25vh 1vw;
+  padding: 0.2em 0.65em;
   border-radius: 999px;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
 }
 
 .meta-line {
   display: flex;
   align-items: center;
-  gap: 0.9vw;
-  font-size: clamp(0.95rem, 2.1vw, 1.45rem);
+  gap: clamp(4px, 0.7cqi, 10px);
+  font-size: clamp(0.6rem, min(1.6cqi, 1.45cqh), 1.2rem);
   color: #334155;
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .meta-code {
@@ -517,25 +669,26 @@ onMounted(() => {
 }
 
 .pickup-dial {
-  --size: 6vh;
+  --size: clamp(28px, min(7.5cqi, 5.4cqh), 64px);
   flex-shrink: 0;
-  font-size: clamp(1.05rem, 2.4vw, 1.65rem);
+  font-size: clamp(0.62rem, min(2cqi, 1.6cqh), 1.35rem);
 }
 
 /* Bottom part of each pickup card: single full-width progress bar */
 .pickup-bar-single {
   display: flex;
   flex-direction: column;
-  gap: 0.5vh;
+  gap: clamp(2px, 0.4cqh, 6px);
   width: 100%;
-  margin-top: 0.6vh;
+  margin-top: clamp(2px, 0.4cqh, 6px);
 }
 
 .prog-head {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  font-size: clamp(0.95rem, 2.1vw, 1.45rem);
+  gap: 8px;
+  font-size: clamp(0.58rem, min(1.7cqi, 1.45cqh), 1.2rem);
   color: var(--clr-text-dark);
 }
 
@@ -544,12 +697,14 @@ onMounted(() => {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: #1e293b;
+  white-space: nowrap;
 }
 
 .prog-val {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   color: #334155;
+  white-space: nowrap;
 }
 
 .prog-val strong {
@@ -559,8 +714,7 @@ onMounted(() => {
 
 .prog-track {
   width: 100%;
-  height: 1.9vh;
-  min-height: 14px;
+  height: clamp(6px, 1.4cqh, 18px);
   background: #cbd5e1;
   border-radius: 999px;
   overflow: hidden;
@@ -583,5 +737,60 @@ onMounted(() => {
 
 .fill-bad {
   background: linear-gradient(90deg, #b91c1c 0%, #d6252c 100%);
+}
+
+.nd-empty {
+  flex: 1 1 0;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  font-size: clamp(0.85rem, min(2.5cqi, 2.2cqh), 1.6rem);
+  font-weight: 600;
+  opacity: 0.9;
+}
+
+/* Compact tile adaptation (e.g. WarehouseMetaDashboard 2x4 iframes ~408x508) */
+@container nd-view (max-height: 660px) {
+  .nd-kpi-area {
+    flex-basis: clamp(46px, 14.5cqh, 96px);
+  }
+
+  .meta-line {
+    display: none;
+  }
+
+  .carrier-code-inline {
+    display: inline;
+  }
+
+  .prog-label {
+    display: none;
+  }
+
+  .prog-head {
+    justify-content: flex-end;
+  }
+
+  .pickup-card {
+    padding: 4px 8px;
+  }
+}
+
+@container nd-view (max-width: 560px) {
+  .meta-line {
+    display: none;
+  }
+
+  .carrier-code-inline {
+    display: inline;
+  }
+
+  .prog-label {
+    display: none;
+  }
+
+  .prog-head {
+    justify-content: flex-end;
+  }
 }
 </style>

@@ -59,27 +59,44 @@ watchEffect(() => {
   setBodyColor(activeStatus)
 })
 
+const REQUEST_TIMEOUT_MS = 8_000
+let fetchInFlight = false
+let fetchTimer: ReturnType<typeof setInterval> | null = null
+let slotTimer: ReturnType<typeof setInterval> | null = null
+
 const fetchData = async () => {
+  if (fetchInFlight) return
+  fetchInFlight = true
   try {
-    const res = await axios.get(props.api)
+    const signal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+        : undefined
+    const res = await axios.get(props.api, {
+      params: { _ts: Date.now() },
+      timeout: REQUEST_TIMEOUT_MS,
+      ...(signal ? { signal } : {})
+    })
     data.value = res.data
     geekStatus.value = normalizeStatus(res.data?.status)
   } catch (err) {
     console.error('Failed to fetch dashboard data:', err)
+  } finally {
+    fetchInFlight = false
   }
 }
 
 onMounted(() => {
   fetchData()
-  const fetchTimer = setInterval(fetchData, 5_000)
-  const slotTimer = setInterval(() => {
+  fetchTimer = setInterval(fetchData, 5_000)
+  slotTimer = setInterval(() => {
     currentSlot.value = Math.floor(Date.now() / ROTATION_INTERVAL_MS) % 2
   }, 250)
+})
 
-  onBeforeUnmount(() => {
-    clearInterval(fetchTimer)
-    clearInterval(slotTimer)
-  })
+onBeforeUnmount(() => {
+  if (fetchTimer) clearInterval(fetchTimer)
+  if (slotTimer) clearInterval(slotTimer)
 })
 </script>
 
@@ -147,7 +164,9 @@ onMounted(() => {
 .loop-face {
   position: absolute;
   inset: 0;
-  display: block;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   overflow: hidden;
   backface-visibility: hidden;
   -webkit-backface-visibility: hidden;
@@ -163,10 +182,6 @@ onMounted(() => {
   mix-blend-mode: multiply;
   pointer-events: none;
   z-index: 0;
-}
-
-:global(html.no-bg) .loop-face::before {
-  display: none;
 }
 
 .loop-face > :deep(*) {

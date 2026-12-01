@@ -82,23 +82,41 @@ function splitDateTime(raw: string): { date: string; time: string } {
   }
 }
 
+const REQUEST_TIMEOUT_MS = 8_000
+let fetchInFlight = false
+let pollTimer: ReturnType<typeof setInterval> | null = null
+
 const fetchData = async () => {
-  const isLocal =
-    typeof window !== 'undefined' &&
-    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+  if (fetchInFlight) return
+  fetchInFlight = true
+  try {
+    const isLocal =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
 
-  const endpoints = isLocal ? [LOCAL_API, CLOUD_API] : [CLOUD_API]
+    const endpoints = isLocal ? [LOCAL_API, CLOUD_API] : [CLOUD_API]
 
-  for (const url of endpoints) {
-    try {
-      const res = await axios.get(url)
-      if (Array.isArray(res.data?.binding_rows)) {
-        rows.value = normalizeRows(res.data.binding_rows)
-        return
+    for (const url of endpoints) {
+      try {
+        const signal =
+          typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+            : undefined
+        const res = await axios.get(url, {
+          params: { _ts: Date.now() },
+          timeout: REQUEST_TIMEOUT_MS,
+          ...(signal ? { signal } : {})
+        })
+        if (Array.isArray(res.data?.binding_rows)) {
+          rows.value = normalizeRows(res.data.binding_rows)
+          return
+        }
+      } catch {
+        // try next endpoint or keep current/default rows
       }
-    } catch {
-      // try next endpoint or keep current/default rows
     }
+  } finally {
+    fetchInFlight = false
   }
 }
 
@@ -111,13 +129,14 @@ onMounted(() => {
   document.documentElement.classList.add('no-bg')
 
   fetchData()
-  const id = setInterval(fetchData, 5_000)
-  onBeforeUnmount(() => {
-    clearInterval(id)
-    if (!hadNoBgClass) {
-      document.documentElement.classList.remove('no-bg')
-    }
-  })
+  pollTimer = setInterval(fetchData, 5_000)
+})
+
+onBeforeUnmount(() => {
+  if (pollTimer) clearInterval(pollTimer)
+  if (!hadNoBgClass) {
+    document.documentElement.classList.remove('no-bg')
+  }
 })
 </script>
 

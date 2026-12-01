@@ -47,8 +47,8 @@ async def handle_pubsub_push(pubsub_msg: PubSubMessage):
 
     # 2) Extract useful fields -------------------------------------------------
     job_id        = job_data.get("HEADER_ID")
-    comment       = job_data.get("HIGH_OVER_PROCESS", "").strip()   # Change here
-    operator_name = job_data.get("EMPLOYEE_CODE", "").strip() or "Unknown"
+    comment       = (job_data.get("HIGH_OVER_PROCESS") or "").strip()   # Change here
+    operator_name = (job_data.get("EMPLOYEE_CODE") or "").strip() or "Unknown"
     now           = datetime.now(timezone.utc)
     job_type = comment  # Get the job type based on comment
 
